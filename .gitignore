@@ -1,15 +1,30 @@
+# IDE / окружение
 .idea/
 **/.idea/
 .venv/
 **/.venv/
 __pycache__/
 **/__pycache__/
-build/
-dist/
-**/build/
-**/dist/
 *.pyc
+
+# Сборка
+build/
+**/build/
+dist/
+**/dist/
+
+# Модели и данные (не публикуются: размер и врачебная тайна)
+models/
+data/
 *.pt
 *.pth
 *.h5
-data/
+*.onnx
+*.pkl
+*.npy
+
+# Локальные рабочие материалы
+Progress.txt
+scripts_backup_*/
+*.log
+.env

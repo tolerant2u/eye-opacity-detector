@@ -1,89 +1,118 @@
+# -*- coding: utf-8 -*-
+"""Классическая (без нейросети) автоматическая разметка помутнения роговицы.
+
+Назначение: дать разметчику/врачу черновую маску, которую потом правят вручную
+в `scripts/mask_editor.py`. НЕ использует текущую U-Net, поэтому разметка
+остаётся независимой от модели.
+
+Консервативный режим (по умолчанию):
+- если круг роговицы (Hough) не найден — сохраняется ПУСТАЯ маска (а не весь кадр);
+- маска строится только внутри найденного круга роговицы;
+- если внутри круга нет подходящих по цвету/яркости областей — маска пустая.
+
+Запуск:
+    .venv\\Scripts\\python.exe scripts\\mask_script.py --images <папка_снимков> --out <папка_масок>
+    .venv\\Scripts\\python.exe scripts\\mask_script.py --images ... --out ... --overwrite
+"""
+import argparse
+import json
 import os
-import cv2
-import numpy as np
+import time
 from pathlib import Path
 
-# ================== PATHS ==================
-IMAGES_DIR = r"C:\Users\user\Desktop\NPK\eye_opacity_detector\data\images_all"
-OUT_DIR    = r"C:\Users\user\Desktop\NPK\eye_opacity_detector\data\masks_auto"
+import cv2
+import numpy as np
 
-# ================== SETTINGS ==================
-# Можно менять под датасет:
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_IMAGES_DIR = ROOT / "data" / "images_all"
+DEFAULT_OUT_DIR = ROOT / "data" / "masks_auto"
+
+# ================== НАСТРОЙКИ ЭВРИСТИКИ ==================
 USE_CLAHE = True
 CLAHE_CLIP = 2.0
 CLAHE_GRID = (8, 8)
 
 # Насколько "белёсое" (чем меньше, тем строже)
-AB_CLOSE_THR = 16  # 10..28 (строже -> меньше ложных)
-
+AB_CLOSE_THR = 16  # 10..28
 # Насколько "яркое" (k больше -> строже, меньше масок)
-K = 0.65           # 0.45..0.90 (меньше -> больше выделяет)
-
+K = 0.65           # 0.45..0.90
 # Минимальная площадь компоненты (пиксели)
-MIN_AREA = 80      # 30..200
-
+MIN_AREA = 80
 # Морфология
-OPEN_K = 3         # 0 отключить, 3/5/7
-CLOSE_K = 5        # 0 отключить, 3/5/7
-DILATE_ITERS = 1   # 0..2
-
-# Hough ROI (если круг не находится, ROI = весь кадр)
+OPEN_K = 3
+CLOSE_K = 5
+DILATE_ITERS = 1
+# Hough ROI (поиск круга роговицы на уменьшенной копии)
 HOUGH_DP = 1.2
-HOUGH_MIN_DIST = 80
 HOUGH_PARAM1 = 120
-HOUGH_PARAM2 = 28  # меньше -> чаще находит круг (но ложные)
+HOUGH_PARAM2 = 28
 HOUGH_MIN_R_FRAC = 0.18
 HOUGH_MAX_R_FRAC = 0.48
+HOUGH_MAX_SIDE = 1024
 
-OVERWRITE = False  # True = перегенерить даже если маска уже есть
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
 
-# ================== HELPERS ==================
-def list_image_stems(images_dir: str):
+
+def list_stems(images_dir: Path):
     stems = []
-    for f in os.listdir(images_dir):
-        if f.lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")):
-            stems.append(Path(f).stem)
+    for f in images_dir.iterdir():
+        if f.is_file() and f.suffix.lower() in IMG_EXTS:
+            stems.append(f.stem)
     return sorted(set(stems))
 
-def find_image_for_stem(stem: str, images_dir: str):
-    for ext in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"):
-        p = os.path.join(images_dir, stem + ext)
-        if os.path.exists(p):
+
+def find_image_for_stem(images_dir: Path, stem: str):
+    for ext in IMG_EXTS:
+        p = images_dir / (stem + ext)
+        if p.exists():
             return p
     return None
 
+
 def make_circular_roi(bgr: np.ndarray):
+    """Вернуть маску круга роговицы в исходном размере или None, если круг не найден."""
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.medianBlur(gray, 5)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    if USE_CLAHE:
+        clahe = cv2.createCLAHE(clipLimit=CLAHE_CLIP, tileGridSize=CLAHE_GRID)
+        gray = clahe.apply(gray)
 
-    min_r = int(min(h, w) * HOUGH_MIN_R_FRAC)
-    max_r = int(min(h, w) * HOUGH_MAX_R_FRAC)
+    scale = min(1.0, HOUGH_MAX_SIDE / float(max(h, w)))
+    if scale < 1.0:
+        small = cv2.resize(gray, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        small = gray
+    sh, sw = small.shape[:2]
+    min_r = max(8, int(min(sh, sw) * HOUGH_MIN_R_FRAC))
+    max_r = max(min_r + 1, int(min(sh, sw) * HOUGH_MAX_R_FRAC))
 
-    circles = cv2.HoughCircles(
-        gray, cv2.HOUGH_GRADIENT,
-        dp=HOUGH_DP,
-        minDist=HOUGH_MIN_DIST,
-        param1=HOUGH_PARAM1,
-        param2=HOUGH_PARAM2,
-        minRadius=min_r,
-        maxRadius=max_r
-    )
-
-    roi = np.zeros((h, w), dtype=np.uint8)
-
+    try:
+        circles = cv2.HoughCircles(
+            small, cv2.HOUGH_GRADIENT,
+            dp=HOUGH_DP,
+            minDist=max(20, int(min(sh, sw) * 0.15)),
+            param1=HOUGH_PARAM1,
+            param2=HOUGH_PARAM2,
+            minRadius=min_r,
+            maxRadius=max_r,
+        )
+    except Exception:
+        circles = None
     if circles is None:
-        roi[:] = 255
-        return roi
+        return None
 
-    circles = np.uint16(np.around(circles))
-    # берём самый большой круг (обычно это роговица/радужка)
-    circles = sorted(circles[0], key=lambda c: c[2], reverse=True)
-    x, y, r = circles[0]
-    # чуть уменьшим радиус, чтобы меньше цеплять склеру/веки
-    r = int(r * 0.92)
-    cv2.circle(roi, (int(x), int(y)), max(10, r), 255, -1)
+    cs = np.uint16(np.around(circles))[0]
+    cs = sorted(cs, key=lambda c: int(c[2]), reverse=True)
+    x, y, r = [float(v) for v in cs[0]]
+    x /= scale
+    y /= scale
+    r = (r / scale) * 0.92  # чуть уменьшаем, чтобы не цеплять склеру/веки
+    roi = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(roi, (int(round(x)), int(round(y))), max(10, int(round(r))), 255, -1)
     return roi
+
 
 def clahe_if_needed(gray: np.ndarray):
     if not USE_CLAHE:
@@ -91,102 +120,120 @@ def clahe_if_needed(gray: np.ndarray):
     clahe = cv2.createCLAHE(clipLimit=CLAHE_CLIP, tileGridSize=CLAHE_GRID)
     return clahe.apply(gray)
 
+
 def connected_filter(mask255: np.ndarray, min_area: int):
     num, labels, stats, _ = cv2.connectedComponentsWithStats(mask255, connectivity=8)
-    out = np.zeros_like(mask255)
-    for i in range(1, num):
-        area = stats[i, cv2.CC_STAT_AREA]
-        if area >= min_area:
-            out[labels == i] = 255
-    return out
+    if num <= 1:
+        return np.zeros_like(mask255)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    keep_ids = np.where(areas >= int(min_area))[0] + 1
+    if keep_ids.size == 0:
+        return np.zeros_like(mask255)
+    return np.isin(labels, keep_ids).astype(np.uint8) * 255
 
-def auto_mask_for_image(bgr: np.ndarray):
+
+def auto_mask_for_image(bgr: np.ndarray, conservative: bool = True):
+    """Вернуть (mask255, roi_found). В conservative-режиме без круга маска пустая."""
     h, w = bgr.shape[:2]
     roi = make_circular_roi(bgr)
+    roi_found = roi is not None
+    if roi is None:
+        if conservative:
+            return np.zeros((h, w), dtype=np.uint8), False
+        roi = np.full((h, w), 255, dtype=np.uint8)
 
-    # LAB: L - яркость, a/b - цвет
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     L, a, b = cv2.split(lab)
-
     L2 = clahe_if_needed(L)
 
-    # "белёсость": a и b близко к 128 (нейтральный)
-    ab_close = (np.abs(a.astype(np.int16) - 128) <= AB_CLOSE_THR) & (np.abs(b.astype(np.int16) - 128) <= AB_CLOSE_THR)
+    # "белёсость": a и b близко к 128 (нейтральный цвет)
+    ab_close = ((np.abs(a.astype(np.int16) - 128) <= AB_CLOSE_THR) &
+                (np.abs(b.astype(np.int16) - 128) <= AB_CLOSE_THR))
 
-    # динамический порог яркости по ROI
     L_roi = L2[roi > 0]
     if L_roi.size < 50:
         thr_L = 200
     else:
-        # чем меньше K, тем легче пройти порог
-        thr_L = int(np.clip(np.percentile(L_roi, 85) + K * (np.percentile(L_roi, 95) - np.percentile(L_roi, 50)), 120, 245))
-
+        thr_L = int(np.clip(np.percentile(L_roi, 85) + K * (np.percentile(L_roi, 95) - np.percentile(L_roi, 50)),
+                            120, 245))
     bright = (L2 >= thr_L)
-
     m = (bright & ab_close & (roi > 0)).astype(np.uint8) * 255
 
-    # морфология
     if OPEN_K and OPEN_K >= 3:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (OPEN_K, OPEN_K))
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k, iterations=1)
-
     if CLOSE_K and CLOSE_K >= 3:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CLOSE_K, CLOSE_K))
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, iterations=1)
-
     if DILATE_ITERS > 0:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         m = cv2.dilate(m, k, iterations=DILATE_ITERS)
 
-    # фильтр по площади
     m = connected_filter(m, MIN_AREA)
+    m = cv2.bitwise_and(m, roi)
+    return m, roi_found
 
-    return m
 
-# ================== MAIN ==================
 def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
+    ap = argparse.ArgumentParser(description="Классическая автомаска помутнения роговицы")
+    ap.add_argument("--images", default=str(DEFAULT_IMAGES_DIR), help="папка с обезличенными снимками")
+    ap.add_argument("--out", default=str(DEFAULT_OUT_DIR), help="папка для масок PNG")
+    ap.add_argument("--overwrite", action="store_true", help="перезаписать уже существующие маски")
+    ap.add_argument("--legacy-full-roi", action="store_true",
+                    help="старое поведение: если круг не найден, анализировать весь кадр")
+    args = ap.parse_args()
 
-    stems = list_image_stems(IMAGES_DIR)
-    if not stems:
-        print("Нет изображений в:", IMAGES_DIR)
-        return
+    images_dir = Path(args.images)
+    out_dir = Path(args.out)
+    if not images_dir.is_dir():
+        raise SystemExit("Папка со снимками не найдена.")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    made = 0
-    skipped = 0
-    errors = 0
-
+    stems = list_stems(images_dir)
+    print(f"Найдено снимков: {len(stems)}")
+    stats = {
+        "mode": "legacy_full_roi" if args.legacy_full_roi else "conservative",
+        "images_found": len(stems),
+        "made": 0, "skipped_existing": 0, "errors": 0,
+        "empty_no_circle": 0, "empty_no_opacity": 0, "non_empty": 0,
+    }
+    t0 = time.time()
     for i, stem in enumerate(stems, 1):
-        img_path = find_image_for_stem(stem, IMAGES_DIR)
-        if not img_path:
+        img_path = find_image_for_stem(images_dir, stem)
+        if img_path is None:
             continue
-
-        out_path = os.path.join(OUT_DIR, stem + ".png")
-        if (not OVERWRITE) and os.path.exists(out_path):
-            skipped += 1
+        out_path = out_dir / (stem + ".png")
+        if out_path.exists() and not args.overwrite:
+            stats["skipped_existing"] += 1
             continue
-
         try:
-            bgr = cv2.imread(img_path)
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if bgr is None:
-                raise ValueError("cv2.imread вернул None")
+                raise ValueError("imread failed")
+            if args.legacy_full_roi:
+                # старое поведение: без круга ROI = весь кадр
+                m, _ = auto_mask_for_image(bgr, conservative=False)
+                circle_found = True
+            else:
+                m, circle_found = auto_mask_for_image(bgr, conservative=True)
+            cv2.imwrite(str(out_path), m)
+            stats["made"] += 1
+            if not circle_found:
+                stats["empty_no_circle"] += 1
+            elif int(np.count_nonzero(m)) == 0:
+                stats["empty_no_opacity"] += 1
+            else:
+                stats["non_empty"] += 1
+        except Exception:
+            stats["errors"] += 1
 
-            m = auto_mask_for_image(bgr)
-            cv2.imwrite(out_path, m)
-            made += 1
+    stats["seconds"] = round(time.time() - t0, 2)
+    (out_dir / "mask_stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Готово: создано={stats['made']}, пропущено_существующих={stats['skipped_existing']}, "
+          f"ошибок={stats['errors']}, непустых={stats['non_empty']}, "
+          f"пустых_без_круга={stats['empty_no_circle']}, пустых_без_помутнения={stats['empty_no_opacity']}")
+    print(f"Время: {stats['seconds']} с. Маски: {out_dir}")
 
-            if i % 25 == 0 or i == len(stems):
-                print(f"[{i}/{len(stems)}] saved={made} skipped={skipped} errors={errors}")
-
-        except Exception as e:
-            errors += 1
-            print("ERR:", stem, "->", e)
-
-    print("\nDone.")
-    print("Saved:", made)
-    print("Skipped:", skipped)
-    print("Errors:", errors)
-    print("Out dir:", OUT_DIR)
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,14 @@
+# Python 3.11
+torch==2.4.1
+torchvision==0.19.1
+torch-directml==0.2.5.dev240914
+segmentation-models-pytorch==0.6.0
+timm==1.0.32
+huggingface-hub==2.8.0
+safetensors==0.8.0
+opencv-python==5.1.0.95
+Pillow==13.0.0
+numpy==2.4.6
+tqdm==4.70.2
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
