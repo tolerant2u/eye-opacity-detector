@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import segmentation_models_pytorch as smp
 from eye_gate import EyeGate
+from result_mask_editor import ResultMaskEditor
 
 
 #Поиск файлов и базовые настройки нейросети
@@ -459,12 +460,15 @@ class AppButton(tk.Button):
 class ImagePanel(tk.Frame):
     """Карточка снимка: заголовок, бейдж состояния, поле изображения и подсказка."""
 
-    def __init__(self, parent, title: str, empty_action: str = "Нажмите кнопку загрузки выше"):
+    def __init__(self, parent, title: str, empty_action: str = "Нажмите кнопку загрузки выше", on_edit=None):
         super().__init__(parent, bg=COLOR_WHITE, highlightbackground=COLOR_BORDER,
                          highlightthickness=1, bd=0)
         self._empty_action = empty_action
+        self._on_edit = on_edit
         self._result_shown = False
         self._result_has_mask = True
+        self._has_result = False
+        self._edited = False
         self._hint_override = None
         self._gate_result = None
 
@@ -476,6 +480,8 @@ class ImagePanel(tk.Frame):
         self.title_label.pack(side="left")
         self.badge_label = tk.Label(header, text="", font=(FONT, 9), padx=9, pady=2)
         self.badge_label.pack(side="right")
+        self.edit_btn = AppButton(header, text="Уточнить маску", command=self._edit_clicked,
+                                  kind="soft", font=(FONT, 8), padx=8, pady=3)
 
         # Небольшой запрошенный размер: canvas растягивается по факту, не выталкивая подсказку
         self.canvas = tk.Canvas(self, bg="#FBFCFE", highlightthickness=0, bd=0,
@@ -529,6 +535,17 @@ class ImagePanel(tk.Frame):
         self._update_state_ui()
         self.redraw()
 
+    def _edit_clicked(self):
+        if self._on_edit is not None and self._has_result:
+            self._on_edit()
+
+    def clear_result_flag(self):
+        """Сбросить признаки наличия результата (без изменения изображения)."""
+        self._has_result = False
+        self._result_shown = False
+        self._edited = False
+        self._update_state_ui()
+
     def set_gate_result(self, result):
         """Сохранить результат фильтра «глаз/не глаз + качество» и обновить баннер."""
         self._gate_result = result
@@ -571,11 +588,15 @@ class ImagePanel(tk.Frame):
             self.hint_label.config(text=f"Снимок не подходит: {short}. Загрузите другой снимок.")
             self.canvas.config(cursor="arrow")
         elif self._result_shown:
-            self.badge_label.config(text="анализ выполнен", bg=COLOR_GOOD_BG, fg=COLOR_GOOD)
-            if self._result_has_mask:
-                hint = "Красным выделена область помутнения, жёлтым — область интереса."
+            if self._edited:
+                self.badge_label.config(text="правка врача", bg="#EAF2FB", fg=COLOR_ACCENT)
+                hint = "Маска скорректирована врачом. Красным — итоговая область, жёлтым — ROI."
             else:
-                hint = "Помутнение не обнаружено. Жёлтым показана область интереса."
+                self.badge_label.config(text="анализ выполнен", bg=COLOR_GOOD_BG, fg=COLOR_GOOD)
+                if self._result_has_mask:
+                    hint = "Красным выделена область помутнения, жёлтым — область интереса."
+                else:
+                    hint = "Помутнение не обнаружено. Жёлтым показана область интереса."
             self.hint_label.config(text=hint)
             self.canvas.config(cursor="crosshair")
         elif self.roi_circle_orig is not None:
@@ -595,6 +616,11 @@ class ImagePanel(tk.Frame):
             hint = self._hint_override or "Обведите роговицу: зажмите левую кнопку мыши в центре и потяните до её края."
             self.hint_label.config(text=hint)
             self.canvas.config(cursor="crosshair")
+        if self._has_result and self._on_edit is not None and self.bgr_original is not None:
+            if not self.edit_btn.winfo_ismapped():
+                self.edit_btn.pack(side="right", padx=(0, 8))
+        else:
+            self.edit_btn.pack_forget()
         self._sync_banner()
 
     def _on_configure(self, event=None):
@@ -619,6 +645,8 @@ class ImagePanel(tk.Frame):
         self._center_orig = None
         self._dragging = False
         self._result_shown = False
+        self._has_result = False
+        self._edited = False
         self._hint_override = None
         self._gate_result = None
         self._update_state_ui()
@@ -628,9 +656,11 @@ class ImagePanel(tk.Frame):
         self.pil_shown = bgr_to_pil(bgr_to_show)
         self.redraw()
 
-    def mark_result_done(self, has_mask: bool):
+    def mark_result_done(self, has_mask: bool, edited: bool = False):
         self._result_shown = True
+        self._has_result = True
         self._result_has_mask = bool(has_mask)
+        self._edited = bool(edited)
         self._update_state_ui()
 
     def reset_view_to_original(self):
@@ -645,6 +675,8 @@ class ImagePanel(tk.Frame):
         self._center_orig = None
         self._dragging = False
         self._result_shown = False
+        self._has_result = False
+        self._edited = False
         self._hint_override = None
         self._update_state_ui()
         self.redraw()
@@ -660,6 +692,8 @@ class ImagePanel(tk.Frame):
         self._dragging = False
         self._oval_id = None
         self._result_shown = False
+        self._has_result = False
+        self._edited = False
         self._hint_override = None
         self._gate_result = None
         self._update_state_ui()
@@ -734,6 +768,8 @@ class ImagePanel(tk.Frame):
         self._oval_id = None
         self._hint_override = None
         self._result_shown = False
+        self._has_result = False
+        self._edited = False
 
     def on_drag(self, event):
         if not self._dragging or self.bgr_original is None or self._center_orig is None:
@@ -789,6 +825,8 @@ class EyeComparisonApp:
         self.after_name = ""
         self.before_gate = None
         self.after_gate = None
+        self.before_result = None
+        self.after_result = None
         self.current_limitations = []
 
         # Загрузка модели сегментации
@@ -885,17 +923,28 @@ class EyeComparisonApp:
         self.btn_details.config(text="Показать подробности  ▾")
         self.details_frame.pack_forget()
         self.limit_note.pack_forget()
+        self.edit_note.pack_forget()
         self.current_limitations = []
+        self.before_result = None
+        self.after_result = None
+        self.before_panel.clear_result_flag()
+        self.after_panel.clear_result_flag()
         self.result_frame.pack_forget()
         if not self.empty_state.winfo_ismapped():
             self.empty_state.pack(fill="both", expand=True)
 
-    def _show_limit_note(self, limitations):
+    def _show_notes(self, limitations, edit_text=""):
+        """Показать под вердиктом пометки об ограничении качества и ручной правке."""
+        self.limit_note.pack_forget()
+        self.edit_note.pack_forget()
+        anchor = self.verdict_card
         if limitations:
             self.limit_note.config(text="Оценка ограничена: " + "; ".join(limitations) + ".")
-            self.limit_note.pack(fill="x", padx=16, pady=(0, 8), after=self.verdict_card)
-        else:
-            self.limit_note.pack_forget()
+            self.limit_note.pack(fill="x", padx=16, pady=(0, 8), after=anchor)
+            anchor = self.limit_note
+        if edit_text:
+            self.edit_note.config(text=edit_text)
+            self.edit_note.pack(fill="x", padx=16, pady=(0, 8), after=anchor)
 
     def _write_results(self, text: str):
         self.results_text.config(state="normal")
@@ -1049,9 +1098,11 @@ class EyeComparisonApp:
 
         left = tk.Frame(main, bg=COLOR_BG)
         left.grid(row=0, column=0, sticky="nsew")
-        self.before_panel = ImagePanel(left, "Снимок ДО", "Нажмите «Загрузить ДО»")
+        self.before_panel = ImagePanel(left, "Снимок ДО", "Нажмите «Загрузить ДО»",
+                                       on_edit=lambda: self.open_mask_editor("before"))
         self.before_panel.pack(fill="both", expand=True, pady=(0, 6))
-        self.after_panel = ImagePanel(left, "Снимок ПОСЛЕ", "Нажмите «Загрузить ПОСЛЕ»")
+        self.after_panel = ImagePanel(left, "Снимок ПОСЛЕ", "Нажмите «Загрузить ПОСЛЕ»",
+                                      on_edit=lambda: self.open_mask_editor("after"))
         self.after_panel.pack(fill="both", expand=True, pady=(6, 0))
 
         # ===== Правая панель результатов =====
@@ -1116,6 +1167,11 @@ class EyeComparisonApp:
             wraplength=330, justify="left", padx=10, pady=6,
             highlightbackground=COLOR_WARN_BORDER, highlightthickness=1,
         )
+        self.edit_note = tk.Label(
+            self.result_frame, text="", font=(FONT, 9), bg="#EAF2FB", fg="#1F3A5F",
+            wraplength=330, justify="left", padx=10, pady=6,
+            highlightbackground="#B9C9DA", highlightthickness=1,
+        )
 
         self.metrics_frame = tk.Frame(self.result_frame, bg=COLOR_WHITE)
         self.metric_before = self._make_metric_box(self.metrics_frame, 0)
@@ -1148,7 +1204,7 @@ class EyeComparisonApp:
         self._lockable_buttons = [
             self.btn_before, self.btn_after, self.btn_run, self.btn_help,
             self.btn_reset_roi, self.btn_reset_view, self.btn_reset_all,
-            self.btn_save_report,
+            self.btn_save_report, self.before_panel.edit_btn, self.after_panel.edit_btn,
         ]
 
     # ---------- Режимы и сброс ----------
@@ -1502,63 +1558,151 @@ class EyeComparisonApp:
         lines.append("")
         return "\n".join(lines)
 
-    def run_single(self):
-        bgr = pil_to_bgr(self.before_pil)
-        roi_mask = self.before_panel.get_roi_mask()
-        roi_circle = self.before_panel.roi_circle_orig
-        p, mask_roi, method_info = self._analyze_one(bgr, roi_mask)
+    def _roi_desc(self, roi_circle):
+        if roi_circle:
+            return f"выбран, центр=({roi_circle[0]}, {roi_circle[1]}), радиус={roi_circle[2]}"
+        return "не выбран (анализ всего снимка)"
 
-        # Показ результата с наложенной маской
-        shown = overlay_mask_bgr(bgr, mask_roi, alpha=OVERLAY_ALPHA)
+    def _build_result(self, which):
+        if which == "before":
+            pil = self.before_pil
+            panel = self.before_panel
+            gate = self.before_gate
+            name = self.before_name
+        else:
+            pil = self.after_pil
+            panel = self.after_panel
+            gate = self.after_gate
+            name = self.after_name
+        bgr = pil_to_bgr(pil)
+        roi_mask = panel.get_roi_mask()
+        roi_circle = panel.roi_circle_orig
+        p, mask_roi, method_info = self._analyze_one(bgr, roi_mask)
+        return {
+            "bgr": bgr,
+            "roi_mask": roi_mask,
+            "roi_circle": roi_circle,
+            "ai_mask": mask_roi.copy(),
+            "final_mask": mask_roi.copy(),
+            "ai_percent": float(p),
+            "final_percent": float(p),
+            "edited": False,
+            "method_info": method_info,
+            "gate": gate,
+            "name": name,
+        }
+
+    def _recompute_final(self, res):
+        mask = cv2.bitwise_and(res["final_mask"], res["roi_mask"])
+        res["final_mask"] = mask
+        pct, _ = compute_percent_from_mask(mask, res["roi_mask"])
+        res["final_percent"] = float(pct)
+        res["edited"] = not np.array_equal(mask, res["ai_mask"])
+
+    def open_mask_editor(self, which):
+        if self._busy:
+            return
+        if which == "after" and self.single_mode.get():
+            return
+        res = self.before_result if which == "before" else self.after_result
+        if res is None:
+            messagebox.showwarning("Нет результата", "Сначала выполните анализ снимка.")
+            return
+        if which == "before":
+            label = "Снимок" if self.single_mode.get() else "Снимок ДО"
+        else:
+            label = "Снимок ПОСЛЕ"
+        dlg = ResultMaskEditor(
+            self.root, res["bgr"], res["roi_mask"], res["ai_mask"],
+            res["final_mask"], res["ai_percent"],
+            title=f"Уточнение маски — {label}",
+        )
+        self.root.wait_window(dlg)
+        new_mask = dlg.result_mask
+        if new_mask is None:
+            return
+        res["final_mask"] = new_mask
+        self._recompute_final(res)
+        if self.single_mode.get():
+            self._render_single()
+        else:
+            self._render_compare()
+        edited_any = bool(res["edited"])
+        if self.single_mode.get():
+            edited_any = edited_any
+        else:
+            edited_any = bool(self.before_result and self.before_result["edited"]) or bool(
+                self.after_result and self.after_result["edited"])
+        if edited_any:
+            self.set_status("Маска скорректирована врачом. Процент и вердикт пересчитаны.", "ok")
+        else:
+            self.set_status("Маска возвращена к результату ИИ. Процент и вердикт пересчитаны.", "info")
+
+    def _render_single(self):
+        res = self.before_result
+        if res is None:
+            return
+        bgr = res["bgr"]
+        roi_circle = res["roi_circle"]
+        mask = res["final_mask"]
+        shown = overlay_mask_bgr(bgr, mask, alpha=OVERLAY_ALPHA)
         shown = draw_roi_circle(shown, roi_circle)
         self.before_panel.show_bgr(shown)
-        self.before_panel.mark_result_done(bool(np.any(mask_roi == 255)))
+        self.before_panel.mark_result_done(bool(np.any(mask == 255)), edited=res["edited"])
 
+        p = res["final_percent"]
+        ai = res["ai_percent"]
+        edited = res["edited"]
         verdict_text, _ = verdict_from_percent(p)
-        roi_desc = ("выбран" if roi_circle else "не выбран (анализ всего снимка)")
-        if roi_circle:
-            roi_desc += f", центр=({roi_circle[0]}, {roi_circle[1]}), радиус={roi_circle[2]}"
-
+        roi_desc = self._roi_desc(roi_circle)
+        if edited:
+            edit_report = f"Ручная правка маски: выполнена (ИИ: {ai:.2f}% → врач: {p:.2f}%)\n"
+            edit_note = f"Исходный результат ИИ: {ai:.2f}% → после правки врача: {p:.2f}%"
+        else:
+            edit_report = "Ручная правка маски: не требовалась\n"
+            edit_note = ""
         report = (
             self._report_header("одиночный анализ")
             + "РЕЗУЛЬТАТ\n"
             + f"Доля помутнения: {p:.2f}%\n"
-            + f"Вердикт: {verdict_text}\n\n"
-            + "ПАРАМЕТРЫ АНАЛИЗА\n"
+            + (f"Исходный результат ИИ: {ai:.2f}%\n" if edited else "")
+            + f"Вердикт: {verdict_text}\n"
+            + edit_report
+            + "\nПАРАМЕТРЫ АНАЛИЗА\n"
             + f"Размер снимка: {bgr.shape[1]}x{bgr.shape[0]}\n"
             + f"Область интереса (ROI): {roi_desc}\n"
             + f"Шумовой порог: < {NOISE_FLOOR_PERCENT:.1f}% -> 0%\n"
-            + f"Метод: {method_info}\n"
+            + f"Метод: {res['method_info']}\n"
             + f"Модель: {MODEL_PATH}\n"
             + f"Устройство: {self._device_display()} ({self.unet_device})\n"
         )
         self._write_results(report)
         self._show_result(single=True)
-        self._set_verdict(p, "Вердикт по снимку")
-        self._show_limit_note(self.current_limitations)
+        self._set_verdict(p, "Вердикт по снимку" + (" · после правки врача" if edited else ""))
+        self._show_notes(self.current_limitations, edit_note)
 
-    def run_compare(self):
-        b1 = pil_to_bgr(self.before_pil)
-        b2 = pil_to_bgr(self.after_pil)
-        roi_mask1 = self.before_panel.get_roi_mask()
-        roi_circle1 = self.before_panel.roi_circle_orig
-        roi_mask2 = self.after_panel.get_roi_mask()
-        roi_circle2 = self.after_panel.roi_circle_orig
+    def _render_compare(self):
+        r1 = self.before_result
+        r2 = self.after_result
+        if r1 is None or r2 is None:
+            return
+        b1, b2 = r1["bgr"], r2["bgr"]
+        m1, m2 = r1["final_mask"], r2["final_mask"]
+        c1, c2 = r1["roi_circle"], r2["roi_circle"]
 
-        p1, m1, info1 = self._analyze_one(b1, roi_mask1)
-        p2, m2, info2 = self._analyze_one(b2, roi_mask2)
-        diff = p1 - p2  # положительная разница = помутнение уменьшилось
-
-        # Показываем результаты на панелях
         shown1 = overlay_mask_bgr(b1, m1, alpha=OVERLAY_ALPHA)
-        shown1 = draw_roi_circle(shown1, roi_circle1)
+        shown1 = draw_roi_circle(shown1, c1)
         self.before_panel.show_bgr(shown1)
-        self.before_panel.mark_result_done(bool(np.any(m1 == 255)))
+        self.before_panel.mark_result_done(bool(np.any(m1 == 255)), edited=r1["edited"])
         shown2 = overlay_mask_bgr(b2, m2, alpha=OVERLAY_ALPHA)
-        shown2 = draw_roi_circle(shown2, roi_circle2)
+        shown2 = draw_roi_circle(shown2, c2)
         self.after_panel.show_bgr(shown2)
-        self.after_panel.mark_result_done(bool(np.any(m2 == 255)))
+        self.after_panel.mark_result_done(bool(np.any(m2 == 255)), edited=r2["edited"])
 
+        p1, p2 = r1["final_percent"], r2["final_percent"]
+        ai1, ai2 = r1["ai_percent"], r2["ai_percent"]
+        e1, e2 = r1["edited"], r2["edited"]
+        diff = p1 - p2  # положительная разница = помутнение уменьшилось
         verdict_text, _ = verdict_from_percent(p2)
         if diff > 0.05:
             change_text = f"уменьшение на {diff:.2f} п.п."
@@ -1576,46 +1720,62 @@ class EyeComparisonApp:
             change_sub = "без изменений"
             change_color = COLOR_MUTED
 
-        roi1_desc = "выбран" if roi_circle1 else "не выбран (анализ всего снимка)"
-        if roi_circle1:
-            roi1_desc += f", центр=({roi_circle1[0]}, {roi_circle1[1]}), радиус={roi_circle1[2]}"
-        roi2_desc = "выбран" if roi_circle2 else "не выбран (анализ всего снимка)"
-        if roi_circle2:
-            roi2_desc += f", центр=({roi_circle2[0]}, {roi_circle2[1]}), радиус={roi_circle2[2]}"
-
+        roi1_desc = self._roi_desc(c1)
+        roi2_desc = self._roi_desc(c2)
+        do_line = f"ДО: {p1:.2f}%" + (f" (ИИ: {ai1:.2f}%, правка врача)" if e1 else "") + "\n"
+        posle_line = f"ПОСЛЕ: {p2:.2f}%" + (f" (ИИ: {ai2:.2f}%, правка врача)" if e2 else "") + "\n"
+        if e1 or e2:
+            parts = []
+            if e1:
+                parts.append(f"ДО: ИИ {ai1:.2f}% → врач {p1:.2f}%")
+            if e2:
+                parts.append(f"ПОСЛЕ: ИИ {ai2:.2f}% → врач {p2:.2f}%")
+            edit_report = "Ручная правка маски: выполнена (" + "; ".join(parts) + ")\n"
+            edit_note = "Ручная правка маски — " + "; ".join(parts)
+        else:
+            edit_report = "Ручная правка маски: не требовалась\n"
+            edit_note = ""
         report = (
             self._report_header("сравнение ДО / ПОСЛЕ")
             + "РЕЗУЛЬТАТ\n"
-            + f"ДО: {p1:.2f}%\n"
-            + f"ПОСЛЕ: {p2:.2f}%\n"
+            + do_line
+            + posle_line
             + f"Изменение (ДО − ПОСЛЕ): {change_text}\n"
-            + f"Вердикт по снимку ПОСЛЕ: {verdict_text}\n\n"
-            + "ПАРАМЕТРЫ АНАЛИЗА\n"
+            + f"Вердикт по снимку ПОСЛЕ: {verdict_text}\n"
+            + edit_report
+            + "\nПАРАМЕТРЫ АНАЛИЗА\n"
             + f"Размер ДО: {b1.shape[1]}x{b1.shape[0]}\n"
             + f"Размер ПОСЛЕ: {b2.shape[1]}x{b2.shape[0]}\n"
             + f"ROI ДО: {roi1_desc}\n"
             + f"ROI ПОСЛЕ: {roi2_desc}\n"
             + f"Шумовой порог: < {NOISE_FLOOR_PERCENT:.1f}% -> 0%\n"
-            + f"Метод ДО: {info1}\n"
-            + f"Метод ПОСЛЕ: {info2}\n"
+            + f"Метод ДО: {r1['method_info']}\n"
+            + f"Метод ПОСЛЕ: {r2['method_info']}\n"
             + f"Модель: {MODEL_PATH}\n"
             + f"Устройство: {self._device_display()} ({self.unet_device})\n"
         )
         self._write_results(report)
         self._show_result(single=False)
-        self._set_verdict(p2, "Вердикт по снимку ПОСЛЕ")
-        self._show_limit_note(self.current_limitations)
+        context = "Вердикт по снимку ПОСЛЕ" + (" · после правки врача" if e2 else "")
+        self._set_verdict(p2, context)
+        self._show_notes(self.current_limitations, edit_note)
 
         vt1, _ = verdict_from_percent(p1)
         vt2, _ = verdict_from_percent(p2)
-        self._set_metric(self.metric_before, "ДО", f"{p1:.2f}%", "помутнение",
-                         verdict_palette(vt1)[0])
-        self._set_metric(self.metric_after, "ПОСЛЕ", f"{p2:.2f}%", "помутнение",
-                         verdict_palette(vt2)[0])
+        self._set_metric(self.metric_before, "ДО", f"{p1:.2f}%",
+                         "правка врача" if e1 else "помутнение", verdict_palette(vt1)[0])
+        self._set_metric(self.metric_after, "ПОСЛЕ", f"{p2:.2f}%",
+                         "правка врача" if e2 else "помутнение", verdict_palette(vt2)[0])
         self._set_metric(self.metric_change, "ИЗМЕНЕНИЕ", change_short, change_sub, change_color)
 
+    def run_single(self):
+        self.before_result = self._build_result("before")
+        self._render_single()
 
-# Запуск
+    def run_compare(self):
+        self.before_result = self._build_result("before")
+        self.after_result = self._build_result("after")
+        self._render_compare()
 
 if __name__ == "__main__":
     root = tk.Tk()
